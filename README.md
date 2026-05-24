@@ -35,7 +35,3 @@ python data_quality.py mon_fichier.csv
 
 Python • Pandas • Streamlit • ReportLab • OpenPyXL • Matplotlib • Seaborn
 
-## 📁 Fichier de test
-
-Un fichier CSV d'exemple est disponible dans `sample_data/exemple.csv`
-pour tester l'application directement.
