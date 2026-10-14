@@ -1,0 +1,120 @@
+# CONTEXTE
+
+Tu travailles sur "Data Quality Checker", un outil Python existant qui analyse la qualité d'un fichier CSV ou Excel. Il fonctionne en interface web (Streamlit) et en ligne de commande (rapport PDF). Il calcule un score global sur 100 (40 % complétude, 30 % unicité, 30 % cohérence), avec les labels BONNE (80+), MOYENNE (60+) et CRITIQUE. Il génère aussi des recommandations métier, un rapport PDF de 5 pages et un export Excel de gouvernance à 3 feuilles.
+
+# PREMIÈRE ÉTAPE OBLIGATOIRE : EXPLORER AVANT DE CODER
+
+Avant toute modification :
+1. Parcours l'arborescence du projet et lis le moteur d'analyse, l'application Streamlit, le générateur PDF et l'export Excel.
+2. Vérifie si la fonction de calcul du score prend un DataFrame en entrée et renvoie un résultat sans dépendre de Streamlit ni d'un chemin de fichier. Si ce n'est pas le cas, refactorise-la d'abord pour qu'elle le fasse, sans changer les résultats actuels.
+3. Résume-moi en quelques lignes l'architecture actuelle et ton plan d'intégration, puis commence l'implémentation.
+4. Ne casse pas le mode CLI existant. Ajoute ou adapte des tests pour prouver que les scores actuels restent identiques sur un jeu de données de référence.
+
+# OBJECTIF
+
+Transformer l'outil d'auditeur en assistant de nettoyage interactif (Human-in-the-Loop). Un utilisateur non technique doit pouvoir visualiser les anomalies, les corriger à la main ou valider des corrections suggérées, voir son score remonter en direct, puis exporter un fichier propre.
+
+# ARCHITECTURE ATTENDUE
+
+- Crée un module `interactive_cleaner.py`, SANS aucun import ni appel Streamlit, composé de fonctions pures et testables :
+  - `detect_issues(df, config)` : renvoie les anomalies par catégorie (manquantes, aberrantes/format, doublons), indexées par l'index d'origine du DataFrame et par colonne.
+  - `validate_edits(edits, df, config)` : renvoie les corrections valides et la liste des erreurs (ligne, colonne, message clair).
+  - `apply_edits(df, edits)` : renvoie le nouveau DataFrame et le journal des modifications.
+  - Fonctions de corrections automatiques sûres (voir phase 2).
+- L'interface Streamlit ne fait qu'afficher et appeler ces fonctions.
+- Une classe ou un dictionnaire `config` décrit : colonnes obligatoires, colonnes uniques, type attendu par colonne (texte, nombre, email, téléphone, date, etc.). Pré-remplis-la avec les détections automatiques déjà présentes dans l'outil.
+
+# PHASE 1 : MVP INTERACTIF
+
+## 1. Gestion d'état (st.session_state)
+- `df_original` : copie jamais modifiée.
+- `df_clean` : DataFrame de travail modifié par les corrections.
+- `editor_version` : compteur utilisé dans la `key` des `st.data_editor`, incrémenté après chaque sauvegarde pour réinitialiser les éditeurs.
+- `change_log` : liste des modifications.
+- `score_initial` et `score_courant`.
+- Un bouton "Réinitialiser" qui restaure `df_clean` depuis `df_original`.
+- Le chargement d'un nouveau fichier réinitialise tout l'état.
+
+## 2. Écran de configuration (avant les onglets)
+- `multiselect` des colonnes obligatoires et des colonnes devant être uniques, pré-cochés selon les détections existantes.
+- Sélection du type attendu par colonne (email, téléphone, date, nombre positif, texte libre).
+- Toute modification de la configuration relance l'analyse.
+
+## 3. Onglets de correction
+Trois onglets, avec le nombre d'anomalies dans le titre :
+- 🔴 Données manquantes : cellules vides sur colonnes obligatoires.
+- 🟠 Valeurs aberrantes / erreurs de format : valeurs négatives anormales, dates mal formatées ou mélangées, emails ou téléphones invalides, espaces superflus, incohérences de casse.
+- 🟡 Doublons potentiels : doublons exacts et doublons après normalisation (espaces, casse). PAS de fuzzy matching dans cette version.
+
+Pour les onglets 1 et 2 :
+- Affiche uniquement les lignes problématiques dans `st.data_editor`, en CONSERVANT l'index d'origine (affiché ou conservé en interne) pour réinjecter correctement dans `df_clean`.
+- Utilise `column_config` pour contraindre la saisie (par exemple `NumberColumn(min_value=0)` pour un prix) quand c'est pertinent.
+- Mets en évidence les colonnes en erreur.
+- Limite l'affichage à 500 lignes par défaut, avec un filtre par colonne et une pagination, pour garder l'éditeur rapide.
+- Une ligne peut apparaître dans plusieurs onglets : ne réinjecte QUE les cellules réellement modifiées (`edited_rows`), jamais la ligne entière, pour qu'une sauvegarde n'écrase pas une autre.
+
+Pour l'onglet Doublons :
+- Regroupe par cluster, avec une colonne case à cocher "Supprimer".
+- Par défaut, garde la première occurrence de chaque cluster.
+- Bouton "Appliquer la suppression des doublons".
+
+## 4. Sauvegarde et validation
+- Bouton "Enregistrer les corrections" dans chaque onglet.
+- Au clic : `validate_edits` d'abord. Les corrections valides sont appliquées. Les invalides sont refusées individuellement, avec un `st.warning` ou `st.error` explicite par cellule (ex. "Ligne 42, colonne date_naissance : '31/02/2024' n'est pas une date valide"). Une erreur ne doit jamais bloquer les autres corrections.
+- Refuse les valeurs "placeholder" servant à tricher sur le score : "N/A", "NA", "n/a", "null", "none", "x", "xx", "-", "?", "TBD", "inconnu", cellule vide ou composée uniquement d'espaces, quand la colonne est obligatoire.
+- Valide selon le type : format email, téléphone (formats français et internationaux raisonnables), date parsable, nombre dans la plage autorisée.
+- Après application : incrémente `editor_version`, recalcule les anomalies et le score, puis `st.rerun()`.
+
+## 5. Score en direct
+- En haut de l'interface, affiche le score initial, le score courant, la variation (`st.metric` avec delta), le label et le détail par dimension (complétude, unicité, cohérence).
+- Le score est recalculé à chaque sauvegarde via le moteur existant appliqué à `df_clean`.
+
+## 6. Export du fichier nettoyé
+- Bouton de téléchargement CSV : encodage `utf-8-sig`, séparateur `;` (compatible Excel en France), avec option pour choisir `,` si besoin.
+- Bouton de téléchargement Excel (.xlsx).
+- Les noms de fichiers incluent un suffixe `_nettoye`.
+
+# PHASE 2 : CORRECTIONS RAPIDES ET TRAÇABILITÉ
+
+- Boutons de correction en un clic, avec aperçu du nombre de cellules affectées avant confirmation :
+  - supprimer les espaces superflus ;
+  - uniformiser la casse (choix : minuscules, MAJUSCULES, Nom Propre) par colonne ;
+  - uniformiser le format de date (choix du format cible) ;
+  - supprimer les doublons exacts.
+- Journal des modifications (ligne, colonne, ancienne valeur, nouvelle valeur, type de correction : manuelle ou automatique, horodatage), affichable dans l'interface et exportable en CSV.
+- Rapport PDF : ajoute une section comparatif Avant/Après (scores par dimension, nombre d'anomalies, principales corrections), tout en conservant la structure actuelle.
+- Export Excel de gouvernance : ajoute une feuille "Journal des modifications" et les indicateurs Avant/Après dans le tableau de bord. Les 3 feuilles existantes restent inchangées dans leur logique.
+
+# PHASE 3 : FINITIONS
+
+- Mode CLI `--auto-clean` : applique uniquement les corrections sûres (espaces, casse, doublons exacts), produit le fichier nettoyé, le rapport Avant/Après et le journal.
+- Gestion fine des clusters de doublons (choix de la ligne à conserver, fusion de valeurs).
+
+# CONTRAINTES
+
+- Conserve la séparation analyse / interface. Pas de logique métier dans les fichiers Streamlit.
+- Ne modifie jamais `df_original`. Travaille sur des copies.
+- Gère les gros fichiers raisonnablement (pas de boucle ligne par ligne sur tout le DataFrame quand une opération vectorisée existe).
+- Gère proprement les erreurs : fichier vide, colonne absente, encodage inattendu, types mixtes.
+- Interface et messages en français, ton clair et non technique.
+- Code typé (type hints), docstrings courtes, noms explicites.
+- Mets à jour `requirements.txt` si nécessaire et le README (nouvelles fonctionnalités, lancement, tests).
+- Ignore le `package-lock.json` et le `.gitignore` orienté Vite/Node (restes inutiles). Signale-moi simplement si tu proposes de les supprimer, sans le faire sans mon accord.
+
+# TESTS (pytest)
+
+Écris des tests unitaires pour `interactive_cleaner.py` :
+- détection : ligne avec email vide, prix négatif, doublon exact, doublon après normalisation ;
+- validation : date invalide refusée, placeholder refusé, valeur valide acceptée ;
+- application : l'index d'origine est respecté, deux corrections sur la même ligne dans deux onglets ne s'écrasent pas, le journal est correct ;
+- score : il augmente après correction, et reste identique à l'ancien comportement sur les données non modifiées.
+
+# LIVRAISON
+
+Travaille phase par phase. À la fin de chaque phase :
+1. lance les tests et indique le résultat ;
+2. résume ce qui a changé (fichiers créés et modifiés) ;
+3. explique comment lancer et tester manuellement (commande Streamlit, jeu de données d'exemple) ;
+4. attends mon feu vert avant de passer à la phase suivante.
+
+Commence par la phase d'exploration, puis la Phase 1.
