@@ -48,7 +48,12 @@ from interactive_cleaner import (
     Edit,
     apply_edits,
     apply_row_deletions,
+    auto_remove_exact_duplicates,
+    auto_standardize_case,
+    auto_standardize_dates,
+    auto_strip_spaces,
     auto_detect_config,
+    change_log_to_dataframe,
     detect_duplicate_clusters,
     detect_issues,
     extract_edits_from_editor,
@@ -712,7 +717,12 @@ def fusionner_cartographie_existante(df_nouvelle: pd.DataFrame, sheet_dict: dict
     return df_nouvelle
 
 
-def generer_excel_cartographie(df_carto: pd.DataFrame, nom_fichier_origine: str) -> bytes:
+def generer_excel_cartographie(
+    df_carto: pd.DataFrame,
+    nom_fichier_origine: str,
+    comparaison: dict | None = None,
+    journal: pd.DataFrame | None = None,
+) -> bytes:
     """Génère un fichier Excel de cartographie premium à 3 feuilles avec styles, KPI et listes déroulantes."""
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -845,6 +855,79 @@ def generer_excel_cartographie(df_carto: pd.DataFrame, nom_fichier_origine: str)
         ws_accueil.cell(row=ligne_courante, column=2, value=desc_r).font = font_normal
         ws_accueil.cell(row=ligne_courante, column=2).alignment = Alignment(wrap_text=True, vertical="top")
         ligne_courante += 3
+
+    if comparaison is not None:
+        debut_comparaison = ligne_courante + 1
+        ws_accueil.merge_cells(
+            start_row=debut_comparaison,
+            start_column=1,
+            end_row=debut_comparaison,
+            end_column=4,
+        )
+        titre_comparaison = ws_accueil.cell(
+            row=debut_comparaison,
+            column=1,
+            value="INDICATEURS AVANT / APRÈS NETTOYAGE",
+        )
+        titre_comparaison.font = Font(
+            name="Segoe UI", size=11, bold=True, color="FFFFFF"
+        )
+        titre_comparaison.fill = fill_deep_blue
+        titre_comparaison.alignment = Alignment(horizontal="left", vertical="center")
+
+        ligne_entetes = debut_comparaison + 1
+        entetes_comparaison = ["Indicateur", "Avant", "Après", "Évolution"]
+        for col_idx, header in enumerate(entetes_comparaison, 1):
+            cell = ws_accueil.cell(row=ligne_entetes, column=col_idx, value=header)
+            cell.font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
+            cell.fill = fill_tech_header
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border_thin
+
+        avant = comparaison.get("scores_avant", {})
+        apres = comparaison.get("scores_apres", {})
+        indicateurs = [
+            ("Score global", "Score de qualité global", "score"),
+            ("Score de complétude", "Score de complétude", "score"),
+            ("Score d'unicité", "Score d'unicité", "score"),
+            ("Score de cohérence", "Score de cohérence", "score"),
+        ]
+        lignes_comparaison = [
+            (nom, avant.get(cle, 0), apres.get(cle, 0), "score")
+            for nom, cle, _ in indicateurs
+        ]
+        lignes_comparaison.extend([
+            (
+                "Anomalies détectées",
+                comparaison.get("anomalies_avant", 0),
+                comparaison.get("anomalies_apres", 0),
+                "count",
+            ),
+            (
+                "Corrections enregistrées",
+                0,
+                comparaison.get("nombre_corrections", 0),
+                "count",
+            ),
+        ])
+        for offset, (nom, val_avant, val_apres, kind) in enumerate(
+            lignes_comparaison, ligne_entetes + 1
+        ):
+            evolution = round(float(val_apres) - float(val_avant), 1)
+            vals = [nom, val_avant, val_apres, evolution]
+            for col_idx, val in enumerate(vals, 1):
+                cell = ws_accueil.cell(row=offset, column=col_idx, value=val)
+                cell.font = font_normal
+                cell.fill = fill_zebra_light if offset % 2 == 0 else fill_zebra_white
+                cell.border = border_thin
+                cell.alignment = Alignment(
+                    horizontal="left" if col_idx == 1 else "center",
+                    vertical="center",
+                )
+                if kind == "score" and col_idx > 1:
+                    cell.number_format = "0.0"
+                elif kind == "count" and col_idx > 1:
+                    cell.number_format = "0"
         
     for col_l in ["A", "B", "C", "D", "E", "F", "G", "H"]:
         ws_accueil.column_dimensions[col_l].width = 20
@@ -1025,7 +1108,60 @@ def generer_excel_cartographie(df_carto: pd.DataFrame, nom_fichier_origine: str)
     }
     for col_lettre, l in largeurs_func.items():
         ws_func.column_dimensions[col_lettre].width = l
-        
+
+    if journal is not None:
+        ws_journal = wb.create_sheet(title="Journal des modifications")
+        headers_journal = list(journal.columns) or [
+            "Index", "Colonne", "Ancienne valeur", "Nouvelle valeur",
+            "Type de correction", "Horodatage",
+        ]
+        nb_colonnes_journal = len(headers_journal)
+        ws_journal.merge_cells(
+            start_row=1,
+            start_column=1,
+            end_row=1,
+            end_column=max(1, nb_colonnes_journal),
+        )
+        titre_journal = ws_journal.cell(
+            row=1, column=1, value="JOURNAL DES MODIFICATIONS"
+        )
+        titre_journal.font = Font(name="Segoe UI", size=14, bold=True, color="FFFFFF")
+        titre_journal.fill = fill_deep_blue
+        titre_journal.alignment = Alignment(horizontal="left", vertical="center")
+        for col_idx, header in enumerate(headers_journal, 1):
+            cell = ws_journal.cell(row=2, column=col_idx, value=header)
+            cell.font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
+            cell.fill = fill_tech_header
+            cell.alignment = Alignment(wrap_text=True, horizontal="center")
+            cell.border = border_thin
+
+        for row_idx, values in enumerate(journal.itertuples(index=False, name=None), 3):
+            for col_idx, value in enumerate(values, 1):
+                if pd.isna(value):
+                    value = None
+                elif isinstance(value, np.generic):
+                    value = value.item()
+                cell = ws_journal.cell(row=row_idx, column=col_idx, value=value)
+                cell.font = font_normal
+                cell.fill = fill_zebra_light if row_idx % 2 == 1 else fill_zebra_white
+                cell.border = border_thin
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+        ws_journal.freeze_panes = "A3"
+        ws_journal.auto_filter.ref = (
+            f"A2:{openpyxl.utils.get_column_letter(nb_colonnes_journal)}"
+            f"{max(2, len(journal) + 2)}"
+        )
+        largeurs_journal = [12, 24, 30, 30, 22, 22]
+        for col_idx in range(1, nb_colonnes_journal + 1):
+            ws_journal.column_dimensions[
+                openpyxl.utils.get_column_letter(col_idx)
+            ].width = largeurs_journal[col_idx - 1] if col_idx <= len(
+                largeurs_journal
+            ) else 20
+        ws_journal.row_dimensions[1].height = 24
+        ws_journal.row_dimensions[2].height = 30
+
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

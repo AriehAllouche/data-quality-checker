@@ -674,21 +674,20 @@ def auto_strip_spaces(
             continue
         if not _is_text_series(df_out[col]):
             continue
-        for idx in df_out.index:
-            val = df_out.at[idx, col]
-            if pd.isna(val):
-                continue
-            s = str(val)
-            stripped = s.strip()
-            if stripped != s:
-                old = df_out.at[idx, col]
-                df_out.at[idx, col] = stripped
-                log.append(ChangeEntry(
-                    index=idx, colonne=col,
-                    ancienne_valeur=old, nouvelle_valeur=stripped,
-                    type_correction="automatique", horodatage=now,
-                ))
-                count += 1
+        texte = df_out[col].astype("string")
+        stripped = texte.str.strip()
+        mask = df_out[col].notna() & texte.ne(stripped).fillna(False)
+        for idx in df_out.index[mask.to_numpy(dtype=bool)]:
+            log.append(ChangeEntry(
+                index=idx,
+                colonne=col,
+                ancienne_valeur=df_out.at[idx, col],
+                nouvelle_valeur=stripped.at[idx],
+                type_correction="automatique",
+                horodatage=now,
+            ))
+        df_out.loc[mask, col] = stripped.loc[mask]
+        count += int(mask.sum())
 
     return df_out, log, count
 
@@ -709,26 +708,27 @@ def auto_standardize_case(
     if col not in df_out.columns or not _is_text_series(df_out[col]):
         return df_out, log, 0
 
-    for idx in df_out.index:
-        val = df_out.at[idx, col]
-        if pd.isna(val):
-            continue
-        s = str(val).strip()
-        if mode == "lower":
-            new_val = s.lower()
-        elif mode == "upper":
-            new_val = s.upper()
-        else:
-            new_val = s.title()
-        if new_val != str(val):
-            old = df_out.at[idx, col]
-            df_out.at[idx, col] = new_val
-            log.append(ChangeEntry(
-                index=idx, colonne=col,
-                ancienne_valeur=old, nouvelle_valeur=new_val,
-                type_correction="automatique", horodatage=now,
-            ))
-            count += 1
+    if mode not in ("lower", "upper", "title"):
+        raise ValueError(f"Mode de casse non pris en charge : {mode}")
+    values = df_out[col].astype("string").str.strip()
+    if mode == "lower":
+        new_values = values.str.lower()
+    elif mode == "upper":
+        new_values = values.str.upper()
+    else:
+        new_values = values.str.title()
+    mask = df_out[col].notna() & new_values.ne(df_out[col].astype("string")).fillna(False)
+    for idx in df_out.index[mask.to_numpy(dtype=bool)]:
+        log.append(ChangeEntry(
+            index=idx,
+            colonne=col,
+            ancienne_valeur=df_out.at[idx, col],
+            nouvelle_valeur=new_values.at[idx],
+            type_correction="automatique",
+            horodatage=now,
+        ))
+    df_out.loc[mask, col] = new_values.loc[mask]
+    count = int(mask.sum())
 
     return df_out, log, count
 
@@ -750,24 +750,39 @@ def auto_standardize_dates(
     if col not in df_out.columns:
         return df_out, log, 0
 
-    for idx in df_out.index:
-        val = df_out.at[idx, col]
-        if pd.isna(val):
-            continue
-        s = str(val).strip()
-        parsed = _parse_date(s)
-        if parsed is None:
-            continue
-        new_val = parsed.strftime(target_format)
-        if new_val != s:
-            old = df_out.at[idx, col]
-            df_out.at[idx, col] = new_val
-            log.append(ChangeEntry(
-                index=idx, colonne=col,
-                ancienne_valeur=old, nouvelle_valeur=new_val,
-                type_correction="automatique", horodatage=now,
-            ))
-            count += 1
+    try:
+        datetime.now().strftime(target_format)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Format de date cible invalide : {target_format}") from error
+    source = df_out[col]
+    text = source.astype("string").str.strip()
+    parsed = pd.Series(pd.NaT, index=df_out.index, dtype="datetime64[ns]")
+    for date_format, pattern in DATE_PATTERNS:
+        matches = text.str.match(pattern, na=False)
+        candidate = pd.to_datetime(
+            text.where(matches), format=date_format, errors="coerce"
+        )
+        parsed = parsed.fillna(candidate)
+    remaining = source.notna() & parsed.isna()
+    if remaining.any():
+        parsed = parsed.fillna(pd.to_datetime(
+            text.where(remaining), format="mixed", errors="coerce"
+        ))
+    valid = source.notna() & parsed.notna()
+    new_values = parsed.dt.strftime(target_format)
+    old_values = source.astype("string")
+    mask = valid & new_values.ne(old_values).fillna(False)
+    for idx in df_out.index[mask.to_numpy(dtype=bool)]:
+        log.append(ChangeEntry(
+            index=idx,
+            colonne=col,
+            ancienne_valeur=source.at[idx],
+            nouvelle_valeur=new_values.at[idx],
+            type_correction="automatique",
+            horodatage=now,
+        ))
+    df_out.loc[mask, col] = new_values.loc[mask]
+    count = int(mask.sum())
 
     return df_out, log, count
 
@@ -791,6 +806,13 @@ def auto_remove_exact_duplicates(
 #  EXPORT DU JOURNAL
 # ============================================================
 
+def _journal_cell_value(value: Any) -> str:
+    """Normalise les valeurs du journal pour affichage et export tabulaire."""
+    if pd.isna(value):
+        return ""
+    return str(value)
+
+
 def change_log_to_dataframe(change_log: list[ChangeEntry]) -> pd.DataFrame:
     """Convertit le journal des modifications en DataFrame pour affichage/export."""
     if not change_log:
@@ -802,8 +824,8 @@ def change_log_to_dataframe(change_log: list[ChangeEntry]) -> pd.DataFrame:
         {
             "Index": e.index,
             "Colonne": e.colonne,
-            "Ancienne valeur": e.ancienne_valeur,
-            "Nouvelle valeur": e.nouvelle_valeur,
+            "Ancienne valeur": _journal_cell_value(e.ancienne_valeur),
+            "Nouvelle valeur": _journal_cell_value(e.nouvelle_valeur),
             "Type de correction": e.type_correction,
             "Horodatage": e.horodatage,
         }
