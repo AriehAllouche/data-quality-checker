@@ -1,0 +1,1 @@
+- [Pandas string dtypes](pandas-string-dtypes.md) — pandas 3 infers CSV text as `str`; avoid object-only checks for text columns.

@@ -1,0 +1,9 @@
+matplotlib
+numpy
+openpyxl
+pandas>=2.0
+pytest
+reportlab
+seaborn
+streamlit
+xlrd

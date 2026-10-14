@@ -19,6 +19,7 @@ Dépendances :
 import os
 import sys
 import csv
+import hashlib
 import io
 import re
 import tempfile
@@ -42,6 +43,18 @@ from reportlab.platypus import (
     PageBreak, Image as RLImage,
 )
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
+from interactive_cleaner import (
+    CleanConfig,
+    Edit,
+    apply_edits,
+    apply_row_deletions,
+    auto_detect_config,
+    detect_duplicate_clusters,
+    detect_issues,
+    extract_edits_from_editor,
+    issues_to_dataframe,
+    validate_edits,
+)
 
 
 # ============================================================
@@ -103,7 +116,7 @@ def analyser_completude(df: pd.DataFrame) -> pd.DataFrame:
         s = df[col]
         manquantes = int(s.isna().sum())
         # Cellules vides texte (chaînes vides ou espaces)
-        if s.dtype == object:
+        if pd.api.types.is_string_dtype(s.dtype):
             vides = int(s.fillna("").astype(str).str.strip().eq("").sum())
             manquantes = max(manquantes, vides)
         pct = round(100 * manquantes / n, 2)
@@ -158,7 +171,7 @@ def _est_colonne_date(serie: pd.Series) -> bool:
     """Heuristique : la colonne contient-elle des dates ?"""
     if pd.api.types.is_datetime64_any_dtype(serie):
         return True
-    if serie.dtype != object:
+    if not pd.api.types.is_string_dtype(serie.dtype):
         return False
     ech = serie.dropna().astype(str).head(20)
     if len(ech) == 0:
@@ -193,7 +206,7 @@ def analyser_coherence(df: pd.DataFrame) -> pd.DataFrame:
                 negatifs = int((sn < 0).sum())
 
         # Colonnes texte : espaces, casse, dates mixtes
-        if s.dtype == object:
+        if pd.api.types.is_string_dtype(s.dtype):
             txt = s.dropna().astype(str)
             espaces = int((txt != txt.str.strip()).sum())
             if len(txt) > 0:
@@ -272,6 +285,16 @@ def calculer_scores(df: pd.DataFrame, completude: pd.DataFrame,
         "Score de cohérence": round(score_coherence, 1),
         "Score de qualité global": score_global,
     }
+
+
+def calculer_scores_dataframe(df: pd.DataFrame) -> dict:
+    """Calcule les scores directement depuis un DataFrame, sans interface ni fichier."""
+    return calculer_scores(
+        df,
+        analyser_completude(df),
+        analyser_unicite(df),
+        analyser_coherence(df),
+    )
 
 
 def niveau_qualite(score: float) -> tuple:
@@ -1343,6 +1366,293 @@ def generer_pdf(chemin_pdf: str, meta: dict, scores: dict,
 #  7. INTERFACE STREAMLIT
 # ============================================================
 
+def _mettre_a_jour_corrections(st, edits: list[Edit], config: CleanConfig) -> None:
+    """Valide puis applique individuellement les cellules modifiées."""
+    state = st.session_state
+    result = validate_edits(edits, state["df_clean"], config)
+    state["edit_errors"] = result.erreurs
+    for error in result.erreurs:
+        st.error(
+            f"Ligne {error['index']}, colonne {error['colonne']} : {error['message']}"
+        )
+    if result.valides:
+        state["df_clean"], state["change_log"] = apply_edits(
+            state["df_clean"], result.valides, change_log=state["change_log"]
+        )
+        state["score_courant"] = calculer_scores_dataframe(state["df_clean"])
+        state["editor_version"] += 1
+        st.rerun()
+
+
+def _rendre_onglet_corrections(
+    st,
+    *,
+    categorie: str,
+    titre: str,
+    df: pd.DataFrame,
+    issues: list,
+    config: CleanConfig,
+    editor_version: int,
+    namespace: str,
+) -> None:
+    """Affiche les anomalies d'une catégorie et un éditeur paginé."""
+    with st.container():
+        st.subheader(titre)
+        if not issues:
+            st.success("Aucune anomalie détectée dans cette catégorie.")
+            return
+
+        colonnes_en_erreur = list(dict.fromkeys(
+            issue.colonne for issue in issues if issue.colonne in df.columns
+        ))
+        options_colonnes = ["Toutes les colonnes", *map(str, colonnes_en_erreur)]
+        filtre = st.selectbox(
+            "Filtrer par colonne en anomalie",
+            options_colonnes,
+            key=f"filtre_{namespace}_{categorie}_{editor_version}",
+        )
+        filtered_issues = issues
+        if filtre != "Toutes les colonnes":
+            filtered_issues = [issue for issue in issues if str(issue.colonne) == filtre]
+
+        row_indices = list(dict.fromkeys(issue.index for issue in filtered_issues))
+        limite = st.number_input(
+            "Lignes à afficher au maximum",
+            min_value=50,
+            max_value=2000,
+            value=500,
+            step=50,
+            key=f"limite_{namespace}_{categorie}_{editor_version}_{filtre}",
+        )
+        total = len(row_indices)
+        visible_indices = row_indices[:int(limite)]
+        page_size = 50
+        page_count = max(1, (len(visible_indices) + page_size - 1) // page_size)
+        page = st.number_input(
+            "Page",
+            min_value=1,
+            max_value=page_count,
+            value=1,
+            step=1,
+            key=f"page_{namespace}_{categorie}_{editor_version}_{filtre}",
+        )
+        if total > len(visible_indices):
+            st.caption(
+                f"{total:,} lignes concernées. Affichage limité aux {len(visible_indices):,} "
+                "premières ; filtrez par colonne pour réduire la liste."
+            )
+        start = (int(page) - 1) * page_size
+        page_indices = visible_indices[start:start + page_size]
+        display_df = df.loc[page_indices].copy()
+        page_issues = [issue for issue in filtered_issues if issue.index in page_indices]
+        st.dataframe(
+            issues_to_dataframe(page_issues),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        column_config = {}
+        problem_columns = {
+            issue.colonne for issue in page_issues if issue.colonne in display_df.columns
+        }
+        for col in display_df.columns:
+            label = f"⚠️ {col}" if col in problem_columns else str(col)
+            if pd.api.types.is_numeric_dtype(display_df[col]):
+                options = {"label": label}
+                if config.types_colonnes.get(col) == "nombre_positif":
+                    options["min_value"] = 0
+                column_config[col] = st.column_config.NumberColumn(**options)
+            else:
+                column_config[col] = st.column_config.TextColumn(label=label)
+
+        filtre_key = hashlib.sha1(str(filtre).encode("utf-8")).hexdigest()[:8]
+        editor_key = (
+            f"editor_{namespace}_{categorie}_{editor_version}_{filtre_key}_{int(page)}"
+        )
+        st.caption(
+            "Modifiez seulement les cellules à corriger. Enregistrez avant de changer "
+            "de filtre ou de page. Les colonnes signalées par ⚠️ contiennent une anomalie."
+        )
+        st.data_editor(
+            display_df,
+            key=editor_key,
+            num_rows="fixed",
+            use_container_width=True,
+            hide_index=False,
+            column_config=column_config,
+        )
+        if st.button(
+            "Enregistrer les corrections",
+            key=f"save_{namespace}_{categorie}_{editor_version}_{filtre_key}_{int(page)}",
+            type="primary",
+        ):
+            widget_state = st.session_state.get(editor_key, {})
+            edited_rows = widget_state.get("edited_rows", {})
+            edits = extract_edits_from_editor(edited_rows, display_df)
+            if not edits:
+                st.info("Aucune cellule modifiée à enregistrer.")
+            else:
+                _mettre_a_jour_corrections(st, edits, config)
+
+
+def _rendre_onglet_doublons(
+    st, df: pd.DataFrame, config: CleanConfig, version: int, namespace: str
+) -> None:
+    """Affiche les clusters de doublons et applique les suppressions cochées."""
+    clusters = detect_duplicate_clusters(df, config)
+    if not clusters:
+        st.success("Aucun doublon exact ou après normalisation détecté.")
+        return
+
+    all_rows = []
+    default_selected = []
+    for cluster_number, cluster in enumerate(clusters, start=1):
+        for occurrence, index in enumerate(cluster):
+            supprimer = occurrence > 0
+            if supprimer:
+                default_selected.append(index)
+            record = {
+                "Cluster": cluster_number,
+                "Index d'origine": index,
+                "Supprimer": supprimer,
+            }
+            for col in df.columns:
+                record[f"Donnée · {col}"] = df.at[index, col]
+            all_rows.append(record)
+
+    state = st.session_state
+    selection_version = (namespace, version)
+    if state.get("dup_selection_version") != selection_version:
+        state["dup_selected_indices"] = list(default_selected)
+        state["dup_selection_version"] = selection_version
+    selected = set(state.get("dup_selected_indices", default_selected))
+
+    limite = st.number_input(
+        "Lignes de doublons à afficher au maximum",
+        min_value=50,
+        max_value=2000,
+        value=500,
+        step=50,
+        key=f"limite_doublons_{namespace}_{version}",
+    )
+    visible_rows = all_rows[:int(limite)]
+    if len(visible_rows) < len(all_rows):
+        st.caption(
+            f"{len(all_rows):,} lignes dans des clusters de doublons ; "
+            f"affichage limité aux {len(visible_rows):,} premières."
+        )
+    page_size = 50
+    page_count = max(1, (len(visible_rows) + page_size - 1) // page_size)
+    page = int(st.number_input(
+        "Page des doublons",
+        min_value=1,
+        max_value=page_count,
+        value=1,
+        key=f"page_doublons_{namespace}_{version}",
+    ))
+    start = (page - 1) * page_size
+    page_rows = visible_rows[start:start + page_size]
+    page_df = pd.DataFrame(page_rows)
+    page_df["Supprimer"] = page_df["Index d'origine"].isin(selected)
+    editor_key = f"duplicate_editor_{namespace}_{version}_{page}"
+    state[f"{editor_key}_indices"] = page_df["Index d'origine"].tolist()
+
+    def enregistrer_selection() -> None:
+        widget_state = state.get(editor_key, {})
+        edited_rows = widget_state.get("edited_rows", {})
+        indices_page = state.get(f"{editor_key}_indices", [])
+        selections = set(state.get("dup_selected_indices", []))
+        for position, changes in edited_rows.items():
+            if "Supprimer" not in changes:
+                continue
+            row_position = int(position)
+            if row_position < 0 or row_position >= len(indices_page):
+                continue
+            index = indices_page[row_position]
+            if changes["Supprimer"]:
+                selections.add(index)
+            else:
+                selections.discard(index)
+        state["dup_selected_indices"] = list(selections)
+
+    column_config = {
+        "Cluster": st.column_config.NumberColumn(disabled=True),
+        "Index d'origine": (
+            st.column_config.NumberColumn(disabled=True)
+            if pd.api.types.is_numeric_dtype(page_df["Index d'origine"])
+            else st.column_config.TextColumn(disabled=True)
+        ),
+        "Supprimer": st.column_config.CheckboxColumn(
+            "Supprimer", help="Par défaut, la première ligne du cluster est conservée."
+        ),
+    }
+    for col in df.columns:
+        label = f"Donnée · {col}"
+        if pd.api.types.is_numeric_dtype(page_df[label]):
+            column_config[label] = st.column_config.NumberColumn(disabled=True)
+        else:
+            column_config[label] = st.column_config.TextColumn(disabled=True)
+    st.data_editor(
+        page_df,
+        key=editor_key,
+        num_rows="fixed",
+        use_container_width=True,
+        hide_index=True,
+        column_config=column_config,
+        on_change=enregistrer_selection,
+    )
+    st.caption(
+        f"{len(clusters)} cluster(s) — {len(all_rows)} ligne(s) concernée(s). "
+        "La première occurrence de chaque cluster est conservée par défaut."
+    )
+    if st.button(
+        "Appliquer la suppression des doublons",
+        key=f"delete_duplicates_{namespace}_{version}",
+    ):
+        indices = list(state.get("dup_selected_indices", default_selected))
+        if not indices:
+            st.info("Aucune ligne n'est cochée pour suppression.")
+            return
+        state["df_clean"], state["change_log"] = apply_row_deletions(
+            state["df_clean"], indices, change_log=state["change_log"]
+        )
+        state["score_courant"] = calculer_scores_dataframe(state["df_clean"])
+        state["editor_version"] += 1
+        st.rerun()
+
+
+def _rendre_exports_nettoyes(
+    st, df: pd.DataFrame, nom_fichier: str, namespace: str
+) -> None:
+    """Propose les téléchargements CSV et Excel du DataFrame nettoyé."""
+    st.subheader("Télécharger le fichier nettoyé")
+    separateur = st.selectbox(
+        "Séparateur CSV",
+        options=[(";", "Point-virgule (;) — recommandé pour Excel en France"),
+                 (",", "Virgule (,)")],
+        format_func=lambda option: option[1],
+        key=f"csv_separator_{namespace}",
+    )[0]
+    nom_base = os.path.splitext(nom_fichier)[0]
+    csv_data = df.to_csv(index=False, sep=separateur).encode("utf-8-sig")
+    st.download_button(
+        "Télécharger en CSV",
+        data=csv_data,
+        file_name=f"{nom_base}_nettoye.csv",
+        mime="text/csv",
+    )
+    excel_buffer = io.BytesIO()
+    try:
+        df.to_excel(excel_buffer, index=False, engine="openpyxl")
+        st.download_button(
+            "Télécharger en Excel",
+            data=excel_buffer.getvalue(),
+            file_name=f"{nom_base}_nettoye.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as error:
+        st.error(f"Impossible de préparer le fichier Excel : {error}")
+
 def lancer_streamlit():
     """Interface Streamlit complète."""
     import streamlit as st
@@ -1354,25 +1664,131 @@ def lancer_streamlit():
     st.caption("Analyse de la qualité de vos données — pensée pour les profils métiers.")
 
     fichier = st.file_uploader("Déposez un fichier CSV ou Excel",
-                               type=["csv", "xlsx", "xls"])
+                               type=["csv", "xlsx", "xls"],
+                               key="dataset_uploader")
     if fichier is None:
         st.info("👆 Importez un fichier pour démarrer l'analyse.")
         return
 
-    # Sauvegarde temporaire
-    suffixe = os.path.splitext(fichier.name)[1]
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffixe)
-    tmp.write(fichier.getbuffer())
-    tmp.close()
-    chemin = tmp.name
+    contenu = fichier.getvalue()
+    empreinte = hashlib.sha256(contenu).hexdigest()
+    signature_fichier = (
+        f"{fichier.name}:{getattr(fichier, 'file_id', '')}:{empreinte}"
+    )
+    state = st.session_state
+    if state.get("source_signature") != signature_fichier:
+        suffixe = os.path.splitext(fichier.name)[1]
+        chemin_temporaire = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffixe) as temporaire:
+                temporaire.write(contenu)
+                chemin_temporaire = temporaire.name
+            nouveau_df = charger_fichier(chemin_temporaire)
+            if len(nouveau_df.columns) == 0:
+                st.error("Le fichier ne contient aucune colonne exploitable.")
+                return
+            if len(nouveau_df.index) == 0:
+                st.error("Le fichier ne contient aucune ligne de données.")
+                return
+            nouveau_df.columns = [str(col) for col in nouveau_df.columns]
+            config_initiale = auto_detect_config(nouveau_df)
+            score_initial = calculer_scores_dataframe(nouveau_df)
+        except Exception as error:
+            st.error(f"Impossible de charger le fichier : {error}")
+            return
+        finally:
+            if chemin_temporaire and os.path.exists(chemin_temporaire):
+                os.unlink(chemin_temporaire)
 
-    try:
-        df = charger_fichier(chemin)
-    except Exception as e:
-        st.error(f"Impossible de charger le fichier : {e}")
-        return
+        state["source_signature"] = signature_fichier
+        state["file_name"] = fichier.name
+        state["file_size"] = len(contenu)
+        state["df_original"] = nouveau_df.copy(deep=True)
+        state["df_clean"] = nouveau_df.copy(deep=True)
+        state["clean_config"] = config_initiale
+        state["editor_version"] = 0
+        state["change_log"] = []
+        state["score_initial"] = score_initial
+        state["score_courant"] = score_initial
+        state["edit_errors"] = []
+        state["dup_selection_version"] = -1
+        state["dup_selected_indices"] = []
 
-    meta = obtenir_metadonnees(chemin, df)
+    df_original = state["df_original"]
+    df = state["df_clean"]
+    nom_fichier = state["file_name"]
+    token_fichier = hashlib.sha256(signature_fichier.encode("utf-8")).hexdigest()[:12]
+    meta = {
+        "nom_fichier": nom_fichier,
+        "taille_ko": round(state["file_size"] / 1024, 2),
+        "taille_mo": round(state["file_size"] / (1024 * 1024), 3),
+        "nb_lignes": int(df.shape[0]),
+        "nb_colonnes": int(df.shape[1]),
+        "colonnes": list(df.columns),
+        "types": {col: str(df[col].dtype) for col in df.columns},
+    }
+
+    # Configuration des règles métier, préremplie avec les détections disponibles.
+    types = ["texte", "nombre", "nombre_positif", "email", "telephone", "date", "code_postal"]
+    libelles_types = {
+        "texte": "Texte libre",
+        "nombre": "Nombre",
+        "nombre_positif": "Nombre positif",
+        "email": "Email",
+        "telephone": "Téléphone",
+        "date": "Date",
+        "code_postal": "Code postal",
+    }
+    config_actuelle = state["clean_config"]
+    with st.expander("⚙️ Configurer les règles de qualité", expanded=True):
+        col_obligatoire, col_unique = st.columns(2)
+        obligatoires = col_obligatoire.multiselect(
+            "Colonnes obligatoires",
+            options=list(df.columns),
+            default=[col for col in config_actuelle.colonnes_obligatoires if col in df.columns],
+            key=f"required_{token_fichier}",
+        )
+        uniques = col_unique.multiselect(
+            "Colonnes qui doivent être uniques",
+            options=list(df.columns),
+            default=[col for col in config_actuelle.colonnes_uniques if col in df.columns],
+            key=f"unique_{token_fichier}",
+        )
+        st.markdown("**Type attendu par colonne**")
+        type_columns = st.columns(3)
+        types_colonnes = {}
+        for position, col in enumerate(df.columns):
+            valeur_initiale = config_actuelle.types_colonnes.get(col, "texte")
+            choix = type_columns[position % 3].selectbox(
+                str(col),
+                options=types,
+                index=types.index(valeur_initiale) if valeur_initiale in types else 0,
+                format_func=lambda value: libelles_types[value],
+                key=f"expected_type_{token_fichier}_{position}",
+            )
+            types_colonnes[col] = choix
+
+    nouvelle_config = CleanConfig(
+        colonnes_obligatoires=list(obligatoires),
+        colonnes_uniques=list(uniques),
+        types_colonnes=types_colonnes,
+    )
+    if nouvelle_config != state["clean_config"]:
+        state["clean_config"] = nouvelle_config
+        state["editor_version"] += 1
+    config = state["clean_config"]
+
+    if st.button("Réinitialiser les corrections", key=f"reset_{token_fichier}"):
+        state["df_clean"] = df_original.copy(deep=True)
+        state["change_log"] = []
+        state["score_courant"] = state["score_initial"]
+        state["edit_errors"] = []
+        state["editor_version"] += 1
+        st.rerun()
+
+    df = state["df_clean"]
+    current_scores = calculer_scores_dataframe(df)
+    state["score_courant"] = current_scores
     completude = analyser_completude(df)
     unicite = analyser_unicite(df)
     coherence = analyser_coherence(df)
@@ -1380,6 +1796,37 @@ def lancer_streamlit():
     recos = generer_recommandations(df, completude, unicite, coherence)
     label, couleur, emoji = niveau_qualite(scores["Score de qualité global"])
     nb_critiques = sum(1 for r in recos if r["priorite"] == 0)
+
+    st.subheader("🎯 Score de qualité et corrections")
+    score_initial = state["score_initial"]
+    score_delta = round(
+        current_scores["Score de qualité global"]
+        - score_initial["Score de qualité global"],
+        1,
+    )
+    score_columns = st.columns(5)
+    score_columns[0].metric(
+        "Score initial", f"{score_initial['Score de qualité global']}/100"
+    )
+    score_columns[1].metric(
+        "Score actuel",
+        f"{current_scores['Score de qualité global']}/100",
+        delta=f"{score_delta:+.1f}",
+    )
+    score_columns[2].metric("Complétude", f"{current_scores['Score de complétude']}/100")
+    score_uni = current_scores["Score d'unicité"]
+    score_columns[3].metric("Unicité", f"{score_uni}/100")
+    score_columns[4].metric("Cohérence", f"{current_scores['Score de cohérence']}/100")
+    label_actuel, _, emoji_actuel = niveau_qualite(
+        current_scores["Score de qualité global"]
+    )
+    st.caption(f"{emoji_actuel} Niveau actuel : **{label_actuel}**")
+    if state["edit_errors"]:
+        st.warning("Certaines corrections n'ont pas été enregistrées :")
+        for error in state["edit_errors"]:
+            st.error(
+                f"Ligne {error['index']}, colonne {error['colonne']} : {error['message']}"
+            )
 
     # ---------- SIDEBAR ----------
     with st.sidebar:
@@ -1452,6 +1899,42 @@ def lancer_streamlit():
         c3.metric("Lignes", f"{meta['nb_lignes']:,}".replace(",", " "))
         c4.metric("Colonnes", meta["nb_colonnes"])
         st.dataframe(df.head(10), use_container_width=True)
+
+    # ---------- NETTOYAGE INTERACTIF ----------
+    anomalies = detect_issues(df, config)
+    onglets_nettoyage = st.tabs([
+        f"🔴 Données manquantes ({len(anomalies['manquantes'])})",
+        f"🟠 Valeurs aberrantes / formats ({len(anomalies['aberrantes'])})",
+        f"🟡 Doublons potentiels ({len(anomalies['doublons'])})",
+    ])
+    with onglets_nettoyage[0]:
+        _rendre_onglet_corrections(
+            st,
+            categorie="manquantes",
+            titre="Données manquantes",
+            df=df,
+            issues=anomalies["manquantes"],
+            config=config,
+            editor_version=state["editor_version"],
+            namespace=token_fichier,
+        )
+    with onglets_nettoyage[1]:
+        _rendre_onglet_corrections(
+            st,
+            categorie="aberrantes",
+            titre="Valeurs aberrantes et erreurs de format",
+            df=df,
+            issues=anomalies["aberrantes"],
+            config=config,
+            editor_version=state["editor_version"],
+            namespace=token_fichier,
+        )
+    with onglets_nettoyage[2]:
+        _rendre_onglet_doublons(
+            st, df, config, state["editor_version"], token_fichier
+        )
+    _rendre_exports_nettoyes(st, df, nom_fichier, token_fichier)
+    st.divider()
 
     # ---------- ONGLETS ----------
     onglets = st.tabs([
@@ -1557,9 +2040,12 @@ def lancer_streamlit():
         )
         
         # Initialisation du session state pour conserver les saisies
-        if "df_carto" not in st.session_state or st.session_state.get("carto_file_name") != meta["nom_fichier"]:
+        if (
+            "df_carto" not in st.session_state
+            or st.session_state.get("carto_file_name") != signature_fichier
+        ):
             st.session_state["df_carto"] = extraire_metadonnees_cartographie(df, completude, unicite, coherence)
-            st.session_state["carto_file_name"] = meta["nom_fichier"]
+            st.session_state["carto_file_name"] = signature_fichier
             
         # Option d'importation d'une cartographie existante
         with st.expander("📂 Importer/Recharger une cartographie existante (Excel)", expanded=False):

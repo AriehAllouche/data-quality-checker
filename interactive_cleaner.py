@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import isfinite
 from typing import Any, Literal
 
 import numpy as np
@@ -49,6 +50,11 @@ DATE_PATTERNS: list[tuple[str, str]] = [
     ("%d-%m-%Y", r"^\d{2}-\d{2}-\d{4}$"),
     ("%Y/%m/%d", r"^\d{4}/\d{2}/\d{2}$"),
 ]
+
+
+def _is_text_series(serie: pd.Series) -> bool:
+    """Compatibilité avec les colonnes texte object et StringDtype de pandas."""
+    return pd.api.types.is_string_dtype(serie.dtype)
 
 
 @dataclass
@@ -125,7 +131,10 @@ def _detect_format_for_config(s: pd.Series) -> str:
     nb_emails = sum(1 for v in echantillon if EMAIL_RE.match(v))
     nb_tels = sum(1 for v in echantillon if TEL_RE.match(v))
     nb_cps = sum(1 for v in echantillon if CP_RE.match(v))
-    nb_dates = sum(1 for v in echantillon if any(p.search(v) for _, p in DATE_PATTERNS))
+    nb_dates = sum(
+        1 for v in echantillon
+        if any(re.search(pattern, v) for _, pattern in DATE_PATTERNS)
+    )
 
     seuil = max(1, total // 3)
     if nb_emails >= seuil:
@@ -171,7 +180,9 @@ def _validate_value(val: Any, col: str, config: CleanConfig) -> str | None:
         if not EMAIL_RE.match(s):
             return f"« {s} » n'est pas un email valide pour la colonne « {col} »."
     elif type_attendu == "telephone":
-        if not TEL_RE.match(s):
+        telephone_compact = re.sub(r"[\s().-]", "", s)
+        telephone_international = re.fullmatch(r"\+?[1-9]\d{7,14}", telephone_compact)
+        if not TEL_RE.match(s) and not telephone_international:
             return f"« {s} » n'est pas un numéro de téléphone valide pour la colonne « {col} »."
     elif type_attendu == "code_postal":
         if not CP_RE.match(s):
@@ -181,9 +192,11 @@ def _validate_value(val: Any, col: str, config: CleanConfig) -> str | None:
             return f"« {s} » n'est pas une date valide pour la colonne « {col} »."
     elif type_attendu in ("nombre", "nombre_positif"):
         try:
-            num = float(s)
+            num = float(s.replace(",", "."))
         except (ValueError, TypeError):
             return f"« {s} » n'est pas un nombre valide pour la colonne « {col} »."
+        if not isfinite(num):
+            return f"« {s} » n'est pas un nombre fini valide pour la colonne « {col} »."
         if type_attendu == "nombre_positif" and num < 0:
             return f"« {s} » est négatif alors que la colonne « {col} » doit contenir une valeur positive."
 
@@ -231,78 +244,188 @@ def detect_issues(
     """
     manquantes: list[IssueRow] = []
     aberrantes: list[IssueRow] = []
-    doublons: list[IssueRow] = []
+    date_patterns = [(fmt, re.compile(pattern)) for fmt, pattern in DATE_PATTERNS]
+
+    def append_issues(
+        mask: pd.Series,
+        col: Any,
+        issue_type: str,
+        message_builder,
+        destination: list[IssueRow] = aberrantes,
+    ) -> None:
+        """Crée des objets uniquement pour les cellules déjà repérées par masques."""
+        selected = mask.fillna(False)
+        for idx in df.index[selected.to_numpy(dtype=bool)]:
+            value = df.at[idx, col]
+            destination.append(IssueRow(
+                index=idx,
+                colonne=col,
+                valeur_actuelle=value,
+                type_anomalie=issue_type,
+                message=message_builder(idx, value),
+            ))
 
     for col in df.columns:
         type_attendu = config.types_colonnes.get(col, "texte")
         s = df[col]
+        texte = s.astype("string")
+        nettoye = texte.str.strip()
+        cellule_vide = s.isna() | nettoye.eq("").fillna(False)
+        obligatoire_vide = cellule_vide
+        if col in config.colonnes_obligatoires:
+            obligatoire_vide = obligatoire_vide | nettoye.str.lower().isin(
+                PLACEHOLDERS
+            ).fillna(False)
+            append_issues(
+                obligatoire_vide,
+                col,
+                "manquante",
+                lambda idx, _value: (
+                    f"Ligne {idx}, colonne « {col} » : valeur manquante ou placeholder."
+                ),
+                destination=manquantes,
+            )
+        a_verifier = ~obligatoire_vide
 
-        for idx in df.index:
-            val = s.loc[idx]
+        if type_attendu in ("nombre", "nombre_positif"):
+            numerique = pd.to_numeric(
+                nettoye.str.replace(",", ".", regex=False), errors="coerce"
+            )
+            valeur_finie = pd.Series(
+                np.isfinite(numerique.fillna(0).to_numpy(dtype=float)),
+                index=df.index,
+            )
+            nombre_invalide = a_verifier & (numerique.isna() | ~valeur_finie)
+            append_issues(
+                nombre_invalide,
+                col,
+                "nombre_invalide",
+                lambda idx, value: (
+                    f"Ligne {idx}, colonne « {col} » : valeur non numérique "
+                    f"(« {str(value).strip()} »)."
+                ),
+            )
+            if type_attendu == "nombre_positif":
+                negatif = a_verifier & numerique.lt(0).fillna(False)
+                append_issues(
+                    negatif,
+                    col,
+                    "negatif",
+                    lambda idx, value: (
+                        f"Ligne {idx}, colonne « {col} » : valeur négative ({value})."
+                    ),
+                )
 
-            # --- Manquantes sur colonnes obligatoires ---
-            if col in config.colonnes_obligatoires and _is_missing_or_placeholder(val, col, config):
-                manquantes.append(IssueRow(
-                    index=idx, colonne=col, valeur_actuelle=val,
-                    type_anomalie="manquante",
-                    message=f"Ligne {idx}, colonne « {col} » : valeur manquante ou placeholder.",
-                ))
-                continue  # on ne double-compte pas comme aberrante
+        if type_attendu == "email":
+            invalid_email = a_verifier & ~nettoye.str.fullmatch(
+                EMAIL_RE.pattern, na=False
+            )
+            append_issues(
+                invalid_email,
+                col,
+                "email_invalide",
+                lambda idx, value: (
+                    f"Ligne {idx}, colonne « {col} » : email invalide "
+                    f"(« {str(value).strip()} »)."
+                ),
+            )
+        elif type_attendu == "telephone":
+            compact = nettoye.str.replace(r"[\s().-]", "", regex=True)
+            telephone_valide = (
+                nettoye.str.fullmatch(TEL_RE.pattern, na=False)
+                | compact.str.fullmatch(r"\+?[1-9]\d{7,14}", na=False)
+            )
+            append_issues(
+                a_verifier & ~telephone_valide,
+                col,
+                "tel_invalide",
+                lambda idx, value: (
+                    f"Ligne {idx}, colonne « {col} » : téléphone invalide "
+                    f"(« {str(value).strip()} »)."
+                ),
+            )
+        elif type_attendu == "code_postal":
+            append_issues(
+                a_verifier & ~nettoye.str.fullmatch(CP_RE.pattern, na=False),
+                col,
+                "cp_invalide",
+                lambda idx, value: (
+                    f"Ligne {idx}, colonne « {col} » : code postal invalide "
+                    f"(« {str(value).strip()} »)."
+                ),
+            )
+        elif type_attendu == "date":
+            date_valide = pd.Series(False, index=df.index)
+            formats = pd.Series(pd.NA, index=df.index, dtype="object")
+            for format_cible, pattern in date_patterns:
+                correspond = nettoye.str.match(pattern, na=False)
+                formats.loc[correspond] = format_cible
+                parsed = pd.to_datetime(
+                    nettoye.where(correspond), format=format_cible, errors="coerce"
+                )
+                date_valide |= parsed.notna()
+            restantes = a_verifier & ~date_valide
+            if restantes.any():
+                date_valide |= pd.to_datetime(
+                    nettoye.where(restantes), errors="coerce", format="mixed"
+                ).notna()
+            append_issues(
+                a_verifier & ~date_valide,
+                col,
+                "date_invalide",
+                lambda idx, value: (
+                    f"Ligne {idx}, colonne « {col} » : date invalide "
+                    f"(« {str(value).strip()} »)."
+                ),
+            )
+            formats_connus = formats.dropna().value_counts()
+            if len(formats_connus) >= 2:
+                dominant = formats_connus.idxmax()
+                formats_mixtes = formats.notna() & formats.ne(dominant)
+                append_issues(
+                    a_verifier & date_valide & formats_mixtes,
+                    col,
+                    "date_format_mixte",
+                    lambda idx, _value: (
+                        f"Ligne {idx}, colonne « {col} » : format de date "
+                        "différent des autres valeurs."
+                    ),
+                )
 
-            if pd.isna(val) or str(val).strip() == "":
-                continue  # vide sur colonne non obligatoire → pas une anomalie
-
-            # --- Aberrantes / format ---
-            s_val = str(val).strip() if not pd.isna(val) else ""
-
-            if type_attendu == "nombre_positif" and pd.api.types.is_numeric_dtype(s):
-                try:
-                    num = float(val)
-                    if num < 0:
-                        aberrantes.append(IssueRow(
-                            index=idx, colonne=col, valeur_actuelle=val,
-                            type_anomalie="negatif",
-                            message=f"Ligne {idx}, colonne « {col} » : valeur négative ({val}).",
-                        ))
-                except (ValueError, TypeError):
-                    pass
-
-            if type_attendu == "email" and not EMAIL_RE.match(s_val):
-                aberrantes.append(IssueRow(
-                    index=idx, colonne=col, valeur_actuelle=val,
-                    type_anomalie="email_invalide",
-                    message=f"Ligne {idx}, colonne « {col} » : email invalide (« {s_val} »).",
-                ))
-
-            if type_attendu == "telephone" and not TEL_RE.match(s_val):
-                aberrantes.append(IssueRow(
-                    index=idx, colonne=col, valeur_actuelle=val,
-                    type_anomalie="tel_invalide",
-                    message=f"Ligne {idx}, colonne « {col} » : téléphone invalide (« {s_val} »).",
-                ))
-
-            if type_attendu == "code_postal" and not CP_RE.match(s_val):
-                aberrantes.append(IssueRow(
-                    index=idx, colonne=col, valeur_actuelle=val,
-                    type_anomalie="cp_invalide",
-                    message=f"Ligne {idx}, colonne « {col} » : code postal invalide (« {s_val} »).",
-                ))
-
-            if type_attendu == "date" and not _parse_date(s_val):
-                aberrantes.append(IssueRow(
-                    index=idx, colonne=col, valeur_actuelle=val,
-                    type_anomalie="date_invalide",
-                    message=f"Ligne {idx}, colonne « {col} » : date invalide (« {s_val} »).",
-                ))
-
-            # Espaces superflus
-            if s.dtype == object and not pd.isna(val):
-                if str(val) != str(val).strip():
-                    aberrantes.append(IssueRow(
-                        index=idx, colonne=col, valeur_actuelle=val,
-                        type_anomalie="espaces",
-                        message=f"Ligne {idx}, colonne « {col} » : espaces superflus détectés.",
-                    ))
+        if _is_text_series(s):
+            espaces = s.notna() & texte.ne(nettoye).fillna(False)
+            append_issues(
+                espaces,
+                col,
+                "espaces",
+                lambda idx, _value: (
+                    f"Ligne {idx}, colonne « {col} » : espaces superflus détectés."
+                ),
+            )
+            if texte.notna().sum() > 5:
+                styles = np.select(
+                    [
+                        texte.str.islower().fillna(False).to_numpy(),
+                        texte.str.isupper().fillna(False).to_numpy(),
+                        texte.str.istitle().fillna(False).to_numpy(),
+                    ],
+                    ["minuscules", "majuscules", "nom_propre"],
+                    default="autre",
+                )
+                styles_series = pd.Series(styles, index=df.index)
+                frequences = styles_series[styles_series != "autre"].value_counts()
+                if len(frequences) >= 2:
+                    dominant = frequences.idxmax()
+                    casse_incoherente = s.notna() & styles_series.ne(dominant)
+                    append_issues(
+                        casse_incoherente,
+                        col,
+                        "casse_incoherente",
+                        lambda idx, _value: (
+                            f"Ligne {idx}, colonne « {col} » : casse différente "
+                            "de la forme dominante."
+                        ),
+                    )
 
     # --- Doublons ---
     doublons = _detect_duplicates(df, config)
@@ -330,7 +453,7 @@ def _detect_duplicates(df: pd.DataFrame, config: CleanConfig) -> list[IssueRow]:
     # Doublons après normalisation (strip + lower sur colonnes texte)
     df_norm = df.copy()
     for col in df.columns:
-        if df[col].dtype == object:
+        if _is_text_series(df[col]):
             df_norm[col] = df_norm[col].astype(str).str.strip().str.lower()
             df_norm[col] = df_norm[col].replace({"nan": np.nan})
     dup_norm_mask = df_norm.duplicated(keep="first")
@@ -352,28 +475,32 @@ def detect_duplicate_clusters(
 
     Le premier élément de chaque cluster est l'occurrence de référence (conservée par défaut).
     """
-    clusters: list[list[int]] = []
-    seen: set[int] = set()
-
+    groups: dict[tuple[Any, ...], list[Any]] = {}
     df_norm = df.copy()
     for col in df.columns:
-        if df[col].dtype == object:
+        if _is_text_series(df[col]):
             df_norm[col] = df_norm[col].astype(str).str.strip().str.lower()
             df_norm[col] = df_norm[col].replace({"nan": np.nan})
 
-    # Construire un hash par ligne normalisée
-    for idx in df.index:
-        if idx in seen:
-            continue
-        row_vals = df_norm.loc[idx].tolist()
-        # Chercher toutes les lignes identiques (normalisées)
-        mask = (df_norm == df_norm.loc[idx]).all(axis=1)
-        cluster = list(df.index[mask])
-        if len(cluster) > 1:
-            clusters.append(cluster)
-            seen.update(cluster)
+    missing_marker = object()
+    for idx, row in df_norm.iterrows():
+        values: list[Any] = []
+        for value in row.tolist():
+            try:
+                missing = bool(pd.isna(value))
+            except (TypeError, ValueError):
+                missing = False
+            if missing:
+                values.append(missing_marker)
+                continue
+            try:
+                hash(value)
+                values.append(value)
+            except TypeError:
+                values.append(repr(value))
+        groups.setdefault(tuple(values), []).append(idx)
 
-    return clusters
+    return [indices for indices in groups.values() if len(indices) > 1]
 
 
 # ============================================================
@@ -468,6 +595,19 @@ def apply_edits(
 
     for edit in edits:
         old_val = df_out.at[edit.index, edit.colonne]
+        try:
+            both_missing = bool(pd.isna(old_val)) and bool(pd.isna(edit.nouvelle_valeur))
+        except (TypeError, ValueError):
+            both_missing = False
+        try:
+            equal = old_val == edit.nouvelle_valeur
+            unchanged = both_missing or (
+                isinstance(equal, (bool, np.bool_)) and bool(equal)
+            )
+        except (TypeError, ValueError):
+            unchanged = both_missing
+        if unchanged:
+            continue
         df_out.at[edit.index, edit.colonne] = edit.nouvelle_valeur
         log.append(ChangeEntry(
             index=edit.index,
@@ -532,7 +672,7 @@ def auto_strip_spaces(
     for col in cols:
         if col not in df_out.columns:
             continue
-        if df_out[col].dtype != object:
+        if not _is_text_series(df_out[col]):
             continue
         for idx in df_out.index:
             val = df_out.at[idx, col]
@@ -566,7 +706,7 @@ def auto_standardize_case(
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     count = 0
 
-    if col not in df_out.columns or df_out[col].dtype != object:
+    if col not in df_out.columns or not _is_text_series(df_out[col]):
         return df_out, log, 0
 
     for idx in df_out.index:
@@ -683,7 +823,9 @@ def issues_to_dataframe(issues: list[IssueRow]) -> pd.DataFrame:
         {
             "Index": i.index,
             "Colonne": i.colonne,
-            "Valeur actuelle": i.valeur_actuelle,
+            "Valeur actuelle": (
+                "" if pd.isna(i.valeur_actuelle) else str(i.valeur_actuelle)
+            ),
             "Type": i.type_anomalie,
             "Message": i.message,
         }

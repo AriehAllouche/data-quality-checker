@@ -17,19 +17,28 @@ et obtenez un rapport complet de qualité.
   exportable en Excel (Data Owner, RGPD, Règles de gestion)
 - 📄 **Export PDF** — rapport structuré avec page de garde et résumé exécutif
 - 📥 **Export Excel** — livrable de gouvernance prêt à partager
+- 🧹 **Nettoyage interactif** — correction des cellules, détection des doublons et suivi du score en direct
+- 📤 **Export du fichier nettoyé** — CSV compatible Excel en France ou classeur Excel
 
 ## 🚀 Lancement
 
 ### Interface web (recommandé)
 ```bash
-pip install -r requirements.txt
-streamlit run data_quality.py
+python -m pip install -r requirements.txt
+streamlit run data_quality.py --server.address 0.0.0.0 --server.port 5000
 ```
 
 ### Ligne de commande
 ```bash
 python data_quality.py mon_fichier.csv
 ```
+
+### Tests
+```bash
+python -m pytest -q
+```
+
+L'interface guide l'utilisateur pour configurer les colonnes obligatoires, uniques et leur type, puis présente les anomalies dans trois onglets de correction. Les corrections invalides sont signalées cellule par cellule sans bloquer les corrections valides. Le bouton **Réinitialiser les corrections** restaure les données importées.
 
 ## 🛠️ Stack technique
 
